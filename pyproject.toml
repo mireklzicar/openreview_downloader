@@ -32,8 +32,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+s3 = [
+  "boto3>=1.34.0,<2.0.0",
+]
 dev = [
   "bump2version",
+  "boto3>=1.34.0,<2.0.0",
+  "moto[s3]>=5.0.0,<6.0.0",
 ]
 
 [project.urls]

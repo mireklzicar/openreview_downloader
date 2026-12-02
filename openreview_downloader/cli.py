@@ -11,6 +11,8 @@ from typing import Dict, Iterable, List, Optional, Pattern, Sequence, Tuple
 
 from tqdm import tqdm
 
+from . import s3cache
+
 # Environment variables can override defaults.
 DEFAULT_VENUE_ID = os.environ.get("VENUE_ID", "NeurIPS.cc/2025/Conference")
 ALL_DECISIONS_TOKEN = "all"
@@ -30,6 +32,7 @@ SEARCHABLE_FIELDS = (
 AUTH_SERVICE = "openreview_downloader"
 AUTH_CONFIG_ENV = "ORDL_AUTH_FILE"
 AUTH_CONFIG_FILENAME = "auth.json"
+API_BASEURL = "https://api2.openreview.net"
 
 
 def auth_config_path() -> Path:
@@ -198,10 +201,53 @@ def build_client(
         allow_prompt=allow_prompt
     )
     return openreview.api.OpenReviewClient(
-        baseurl="https://api2.openreview.net",
+        baseurl=API_BASEURL,
         username=username,
         password=password,
     )
+
+
+class ClientInitError(Exception):
+    """Creating (and signing in) the OpenReview client failed."""
+
+
+class LazyClient:
+    """Create the OpenReview client (and sign in) only when first needed.
+
+    With a warm S3 cache a repeated run never talks to OpenReview at all, not
+    even to log in.
+    """
+
+    def __init__(self, factory) -> None:
+        self._factory = factory
+        self._client = None
+        self._error: Optional[ClientInitError] = None
+
+    @property
+    def initialized(self) -> bool:
+        return self._client is not None
+
+    def get(self):
+        if self._client is None:
+            if self._error is not None:
+                raise self._error
+            try:
+                self._client = self._factory()
+            except Exception as exc:  # noqa: BLE001
+                self._error = ClientInitError(str(exc))
+                raise self._error from exc
+        return self._client
+
+    def __getattr__(self, name: str):
+        return getattr(self.get(), name)
+
+
+def credentials_principal(
+    credentials: Tuple[Optional[str], Optional[str], str]
+) -> str:
+    """Cache scope for the OpenReview identity that will fetch the data."""
+    username, password, _source = credentials
+    return s3cache.principal_scope(username if username and password else None)
 
 
 def conference_dir(venue_id: str) -> Path:
@@ -448,6 +494,63 @@ def parse_args() -> argparse.Namespace:
             "re-run later (existing files are skipped)."
         ),
     )
+    cache_group = parser.add_argument_group(
+        "S3 cache",
+        "Optional private S3 read-through/write-through cache for PDFs and "
+        "OpenReview metadata. Every option can also be set with the matching "
+        "ORDL_S3_CACHE_* environment variable or, without secrets, in "
+        "~/.config/openreview_downloader/cache.json (XDG_CONFIG_HOME, "
+        "ORDL_CACHE_FILE); flags beat env, env beats the file. Credentials come from the "
+        "standard AWS chain (AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, "
+        "AWS_PROFILE, instance roles) or ORDL_S3_CACHE_ACCESS_KEY_ID/"
+        "ORDL_S3_CACHE_SECRET_ACCESS_KEY; they are never taken as flags.",
+    )
+    cache_group.add_argument(
+        "--s3-cache-bucket",
+        metavar="BUCKET",
+        help=f"Enable the cache in this bucket (env {s3cache.ENV_BUCKET}).",
+    )
+    cache_group.add_argument(
+        "--s3-cache-prefix",
+        metavar="PREFIX",
+        help=(
+            f"Key prefix inside the bucket (default: {s3cache.DEFAULT_PREFIX}; "
+            f"env {s3cache.ENV_PREFIX})."
+        ),
+    )
+    cache_group.add_argument(
+        "--s3-cache-endpoint-url",
+        metavar="URL",
+        help=(
+            "Endpoint for S3-compatible storage, e.g. "
+            f"https://fsn1.your-objectstorage.com (env {s3cache.ENV_ENDPOINT_URL})."
+        ),
+    )
+    cache_group.add_argument(
+        "--s3-cache-region",
+        metavar="REGION",
+        help=f"Bucket region (env {s3cache.ENV_REGION}, else AWS defaults).",
+    )
+    cache_group.add_argument(
+        "--s3-cache-profile",
+        metavar="PROFILE",
+        help=f"AWS config/credentials profile to use (env {s3cache.ENV_PROFILE}).",
+    )
+    cache_group.add_argument(
+        "--metadata-ttl",
+        metavar="DURATION",
+        help=(
+            "Reuse cached OpenReview metadata younger than this, e.g. 3600, 30m, "
+            "6h, 2d (default: 6h; env "
+            f"{s3cache.ENV_METADATA_TTL}). 0 always refreshes metadata from "
+            "OpenReview and updates the cache."
+        ),
+    )
+    cache_group.add_argument(
+        "--no-s3-cache",
+        action="store_true",
+        help="Ignore any S3 cache configuration (flags, env, cache file) for this run.",
+    )
     parser.set_defaults(skip_existing=True)
 
     args = parser.parse_args()
@@ -456,6 +559,13 @@ def parse_args() -> argparse.Namespace:
         args.regexes = compile_regexes(args.regex_patterns, args.case_sensitive)
     except argparse.ArgumentTypeError as exc:
         parser.error(str(exc))
+    try:
+        args.s3_cache_notices = []
+        args.s3_cache_config = s3cache.config_from_sources(
+            args, os.environ, args.s3_cache_notices
+        )
+    except s3cache.CacheConfigError as exc:
+        parser.error(f"S3 cache: {exc}")
 
     inspection_requested = bool(
         args.info
@@ -697,16 +807,44 @@ def split_existing(
     return to_download, existing
 
 
+def fetch_query_notes(
+    client,
+    content_query: Dict[str, str],
+    cache: Optional["s3cache.S3Cache"] = None,
+    principal: str = s3cache.ANONYMOUS_PRINCIPAL,
+    cache_ages: Optional[List[float]] = None,
+) -> List:
+    """Fetch one OpenReview note query, through the S3 metadata cache if any."""
+    query = {"api": API_BASEURL, "content": dict(content_query)}
+    if cache is not None:
+        cached = cache.get_metadata(query, principal)
+        if cached is not None:
+            notes, age = cached
+            if cache_ages is not None:
+                cache_ages.append(age)
+            return notes
+    notes = client.get_all_notes(content=dict(content_query))
+    if cache is not None:
+        cache.put_metadata(query, principal, notes)
+    return notes
+
+
 def fetch_notes(
-    client, venue_id: str, need_rejected: bool
+    client,
+    venue_id: str,
+    need_rejected: bool,
+    cache: Optional["s3cache.S3Cache"] = None,
+    principal: str = s3cache.ANONYMOUS_PRINCIPAL,
+    cache_ages: Optional[List[float]] = None,
 ) -> Tuple[List, List]:
-    accepted = client.get_all_notes(content={"venueid": venue_id})
+    def fetch(content_query):
+        return fetch_query_notes(client, content_query, cache, principal, cache_ages)
+
+    accepted = fetch({"venueid": venue_id})
     rejected: List = []
     if need_rejected:
         for suffix in REJECTED_SUFFIXES:
-            rejected.extend(
-                client.get_all_notes(content={"venueid": f"{venue_id}/{suffix}"})
-            )
+            rejected.extend(fetch({"venueid": f"{venue_id}/{suffix}"}))
     return accepted, rejected
 
 
@@ -1085,7 +1223,15 @@ def fetch_pdf(client, session, note_id: str, quota: Quota) -> bytes:
     if response.status_code == 429:
         raise RateLimited(rate_limit_wait_seconds(response), quota.limit)
     if response.status_code == 200:
-        return response.content
+        content = response.content
+        expected = _header_int(response.headers, "content-length")
+        if expected is not None and "content-encoding" not in {
+            str(name).lower() for name in response.headers
+        } and len(content) != expected:
+            raise RuntimeError(
+                f"incomplete download ({len(content)} of {expected} bytes)"
+            )
+        return content
     message = response.text[:500]
     if response.status_code == 403 and "ChallengeRequiredError" in message:
         raise ChallengeRequired(message)
@@ -1131,6 +1277,49 @@ class DownloadProgress(tqdm):
         return info
 
 
+def current_note_for_upload(client, note, warn=None):
+    """Return the note as OpenReview has it now, if it still has our revision.
+
+    ``/attachment`` always serves the *current* PDF, while ``note`` may come
+    from cached (or simply older) metadata. The bytes are uploaded under a
+    revision key only after the note's PDF reference is confirmed unchanged
+    after the download. Otherwise (or if the check fails) they are kept
+    locally and not cached. Only cache misses pay for this check; warm hits
+    stay free of OpenReview requests.
+    """
+    expected = s3cache.note_pdf_ref(note)
+    try:
+        current = client.get_note(note.id)
+    except Exception as exc:  # noqa: BLE001
+        if warn:
+            warn(
+                f"S3 cache: could not confirm the PDF revision of {note.id} "
+                f"({exc}); not caching it."
+            )
+        return None
+    if not expected or s3cache.note_pdf_ref(current) != expected:
+        if warn:
+            warn(
+                f"S3 cache: {note.id} has a newer PDF revision than the listing "
+                "used for this run; saved locally but not cached."
+            )
+        return None
+    return current
+
+
+def save_pdf(path: Path, pdf_bytes: bytes) -> bool:
+    """Write a PDF atomically; report and return False on failure."""
+    try:
+        tmp_path = path.with_suffix(path.suffix + ".part")
+        tmp_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_bytes(pdf_bytes)
+        tmp_path.replace(path)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        tqdm.write(f"Failed to save {path}: {exc}")
+        return False
+
+
 def download_papers(
     client,
     to_download,
@@ -1138,9 +1327,15 @@ def download_papers(
     on_rate_limit: str = "wait",
     session=None,
     sleep=None,
+    cache: Optional["s3cache.S3Cache"] = None,
+    principal: str = s3cache.ANONYMOUS_PRINCIPAL,
 ) -> int:
-    """Download selected papers; return the number saved this run."""
-    session = session or build_pdf_session()
+    """Download selected papers; return the number saved this run.
+
+    With an S3 cache, every paper is first looked up in the cache, so cached
+    papers are saved before any OpenReview rate-limit wait; only misses are
+    fetched from OpenReview and then written through to the cache.
+    """
     quota = Quota()
     saved = 0
     warned_about_quota = False
@@ -1150,22 +1345,56 @@ def download_papers(
     color = use_color()
     width = shutil.get_terminal_size().columns if color else 0
     progress = DownloadProgress(
-        to_download,
+        total=len(to_download),
         unit="paper",
         bar_format="{progress_bar} {n_fmt}/{total_fmt} \u00b7 ETA {remaining}",
     )
     progress.use_color = use_color(sys.stderr)
-    for note, category, path, _match_info in progress:
-        pdf_meta = note.content.get("pdf", {})
-        pdf_field_value = pdf_meta.get("value") if isinstance(pdf_meta, dict) else None
-        if not pdf_field_value:
-            tqdm.write(f"Skipping {note.id}: no pdf field")
-            continue
 
+    def report_saved(category: str, path: Path) -> None:
+        tqdm.write(paper_line(category, path, color=color, width=width))
+
+    upstream = []
+    for item in to_download:
+        note, category, path, _match_info = item
+        if not s3cache.note_pdf_ref(note):
+            tqdm.write(f"Skipping {note.id}: no pdf field")
+            progress.update(1)
+            continue
+        cached = cache.get_pdf(note, principal) if cache is not None else None
+        if cached is None:
+            upstream.append(item)
+            continue
+        if save_pdf(path, cached):
+            saved += 1
+            report_saved(category, path)
+        progress.update(1)
+
+    if upstream:
+        session = session or build_pdf_session()
+    # After waiting out a rate limit, another ordl run sharing the cache may
+    # have stored the papers we still need, so look in the cache again first.
+    recheck_cache = False
+    for index, (note, category, path, _match_info) in enumerate(upstream):
+        if recheck_cache and cache is not None:
+            cached = cache.get_pdf(note, principal)
+            if cached is not None:
+                if save_pdf(path, cached):
+                    saved += 1
+                    report_saved(category, path)
+                progress.update(1)
+                continue
+
+        from_cache = False
         while True:
             try:
                 pdf_bytes = fetch_pdf(client, session, note.id, quota)
                 break
+            except ClientInitError as exc:
+                progress.close()
+                if is_challenge_required(exc):
+                    raise SystemExit(challenge_message()) from None
+                raise SystemExit(f"Could not connect to OpenReview: {exc}") from None
             except RateLimited as exc:
                 limit_text = (
                     f" ({exc.limit} PDFs per {format_duration(quota.window_seconds)})"
@@ -1188,6 +1417,13 @@ def download_papers(
                     "quota to reset. Press Ctrl+C to stop; re-running resumes."
                 )
                 wait_with_countdown(exc.wait_seconds + 5, sleep=sleep)
+                recheck_cache = True
+                if cache is not None:
+                    cached = cache.get_pdf(note, principal)
+                    if cached is not None:
+                        pdf_bytes = cached
+                        from_cache = True
+                        break
             except ChallengeRequired:
                 progress.close()
                 raise SystemExit(challenge_message()) from None
@@ -1196,20 +1432,28 @@ def download_papers(
                 pdf_bytes = None
                 break
 
-        if pdf_bytes is None:
+        if pdf_bytes is not None:
+            # Same strict check as the cache: an empty, non-PDF or truncated
+            # body is never saved, so it can't become a "present" local file
+            # that later runs skip.
+            problem = s3cache.pdf_problem(pdf_bytes)
+            if problem:
+                tqdm.write(f"Failed to fetch {note.id}: {problem}")
+                pdf_bytes = None
+
+        if pdf_bytes is None or not save_pdf(path, pdf_bytes):
+            progress.update(1)
             continue
 
-        try:
-            tmp_path = path.with_suffix(path.suffix + ".part")
-            tmp_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path.write_bytes(pdf_bytes)
-            tmp_path.replace(path)
-            saved += 1
-        except Exception as exc:  # noqa: BLE001
-            tqdm.write(f"Failed to save {path}: {exc}")
-            continue
-
-        tqdm.write(paper_line(category, path, color=color, width=width))
+        saved += 1
+        if cache is not None and not from_cache and cache.write_enabled:
+            # Only bytes fetched from OpenReview in this run are uploaded, and
+            # only after the local save, so a slow cache never costs a PDF.
+            current = current_note_for_upload(client, note, cache.warn)
+            if current is not None:
+                cache.put_pdf(current, principal, pdf_bytes)
+        report_saved(category, path)
+        progress.update(1)
         if (
             not warned_about_quota
             and quota.limit
@@ -1217,7 +1461,7 @@ def download_papers(
             and quota.window_seconds
         ):
             warned_about_quota = True
-            pending = len(to_download) - progress.n - 1
+            pending = len(upstream) - index - 1
             if pending > quota.remaining:
                 windows = (pending - quota.remaining) / quota.limit
                 tqdm.write(
@@ -1247,7 +1491,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         if argv is not None:
             sys.argv = original_argv
 
-    client = build_client()
+    credentials = resolve_credentials()
+    client = LazyClient(lambda: build_client(credentials))
+    principal = credentials_principal(credentials)
+    cache = s3cache.open_cache(
+        getattr(args, "s3_cache_config", None), warn=cache_warning
+    )
+    for notice in getattr(args, "s3_cache_notices", []):
+        print(notice, file=sys.stderr)
+    if cache is not None:
+        print(f"Using S3 cache {cache.config.location}", file=sys.stderr)
+
     base_dir = args.out_dir or conference_dir(args.venue_id)
     if not args.info and not args.list:
         base_dir.mkdir(parents=True, exist_ok=True)
@@ -1258,15 +1512,31 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         transient_status(f"Fetching submissions for {args.venue_id}...")
     else:
         status(f"Fetching accepted submissions for {args.venue_id}...", args)
+    metadata_ages: List[float] = []
     try:
-        accepted, rejected = fetch_notes(client, args.venue_id, need_rejected)
+        accepted, rejected = fetch_notes(
+            client,
+            args.venue_id,
+            need_rejected,
+            cache=cache,
+            principal=principal,
+            cache_ages=metadata_ages,
+        )
     except Exception as exc:  # noqa: BLE001
         if is_challenge_required(exc):
             raise SystemExit(challenge_message()) from None
+        if isinstance(exc, ClientInitError):
+            raise SystemExit(f"Could not connect to OpenReview: {exc}") from None
         raise
     finally:
         if downloading:
             clear_transient_status()
+    if metadata_ages:
+        print(
+            "Using cached OpenReview metadata from S3 "
+            f"(fetched {format_duration(max(metadata_ages))} ago).",
+            file=sys.stderr,
+        )
     if not downloading:
         status(f"Accepted submissions: {len(accepted)}", args)
         if need_rejected:
@@ -1316,9 +1586,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         len(to_download), args.decisions, args.venue_id, already_present
     )
     print(f"\033[1m{heading}\033[0m" if color else heading)
-    saved = download_papers(client, to_download, on_rate_limit=args.on_rate_limit)
+    saved = download_papers(
+        client,
+        to_download,
+        on_rate_limit=args.on_rate_limit,
+        cache=cache,
+        principal=principal,
+    )
     summary = f"Saved {saved} PDF{'' if saved == 1 else 's'} to {base_dir}/"
+    if cache is not None and cache.stats["pdf_hits"]:
+        summary += f" ({cache.stats['pdf_hits']} from S3 cache)"
     print(f"\033[32m\u2713\033[0m {summary}" if color else summary)
+
+
+def cache_warning(message: str) -> None:
+    tqdm.write(message, file=sys.stderr)
 
 
 if __name__ == "__main__":
