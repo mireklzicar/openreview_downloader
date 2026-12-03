@@ -41,7 +41,7 @@ ordl auth status
 ordl auth logout
 ```
 
-When no environment or saved credentials are available, `ordl` asks for your OpenReview email and password interactively before contacting OpenReview.
+When no environment or saved credentials are available, `ordl` asks for your OpenReview email and password interactively before contacting OpenReview. With the [S3 cache](#private-s3-cache-optional) configured, it asks only when something is not cached, so fully cached runs need no sign-in at all.
 
 ### Download rate limits
 
@@ -51,7 +51,7 @@ Use `--on-rate-limit exit` to stop instead of waiting. Re-running the same comma
 
 ### Private S3 cache (optional)
 
-`ordl` can read through and write through a private S3 bucket (AWS S3 or any S3-compatible store such as Hetzner Object Storage, MinIO or Cloudflare R2). With the cache configured, a repeated download takes PDFs from the bucket instead of OpenReview. They don't count against your PDF quota, and other machines or teammates that share the bucket benefit too. OpenReview metadata (the submission lists) is cached as well, so a repeated download with fresh metadata and cached PDFs makes **no OpenReview requests at all, not even a login**.
+`ordl` can read through and write through a private S3 bucket (AWS S3 or any S3-compatible store such as Hetzner Object Storage, MinIO or Cloudflare R2). With the cache configured, a repeated download takes PDFs from the bucket instead of OpenReview. They don't count against your PDF quota, and other machines or teammates that share the bucket benefit too. OpenReview metadata (the submission lists) is cached as well, so a repeated download with fresh metadata and cached PDFs makes **no OpenReview requests at all, not even a login**. You don't even need OpenReview credentials for it: without them, `ordl` reads the world-readable snapshot of the listing that any signed-in run publishes, and asks you to sign in only when a paper or listing is missing from the cache.
 
 Install the optional dependency:
 
@@ -104,6 +104,7 @@ Every key is optional, and only these six keys are accepted. Unknown keys, crede
 
 - **Revisions.** PDFs are keyed by note id and a hash of the note's `pdf` field, which changes whenever authors upload a new PDF. A new revision is therefore a cache miss and is downloaded from OpenReview, never served stale. Because OpenReview's download endpoint always returns the *current* PDF, `ordl` uploads a freshly downloaded PDF only after re-reading the note and confirming that its revision still matches the listing used for the run. On a mismatch, or if the check fails, the PDF is saved locally but not cached. This adds one metadata request per cache miss, which doesn't count against the PDF quota. Cache hits need no OpenReview requests, so a full replay stays at zero. Within the metadata TTL, `ordl` works from the cached submission list. Lower `--metadata-ttl` (or use `0`) when you need to pick up decisions or revisions made in the last hours.
 - **Scoping by principal.** Metadata, and PDFs of papers that are not world-readable, are stored under `principals/<id>/`. `<id>` is `anonymous` or a SHA-256-derived id of the OpenReview username, so no email appears in keys. A PDF is shared under `public/` only when the note's readers include `everyone`, the note has no `nonreaders`, and the `pdf` field has no `nonreaders` and no `readers` list without `everyone`. Anything restricted, missing or malformed counts as private. Cached metadata keeps only the fields `ordl` uses: id, number, note readers/nonreaders, and the value plus readers/nonreaders of title, authors, abstract, keywords, TLDR, venue, venueid, decision and pdf. Other content fields (reviews, supplementary material, and so on) are never written to the cache.
+- **Without signing in.** Every signed-in metadata fetch also stores a world-readable snapshot under `public/metadata/`: only notes readable by `everyone` without `nonreaders`, and only their fields that are readable by everyone. This is what an anonymous OpenReview request would show (for example, NeurIPS 2026 lists 298 rejected papers when signed in and 294 in the snapshot). Runs without credentials read that snapshot and public PDFs, and never prompt while everything is cached. On the first miss, `ordl` asks for credentials in a terminal, or stops with an `ordl auth` hint when it can't ask. After a sign-in partway through a run, the rest of the run reads and writes under the signed-in account. If the snapshot is older than the metadata TTL and OpenReview can't be asked without signing in, `ordl` uses the snapshot anyway and says how old it is (`--metadata-ttl 0` turns this off). Signed-in runs never read the public snapshot.
 - **Validation and fallback.** Cached PDFs are verified (PDF header, `%%EOF` marker and stored SHA-256) before use. Corrupt entries are ignored and replaced from OpenReview. Cached metadata is validated note by note, and an entry with any malformed record is ignored and refreshed from OpenReview. Downloaded PDFs must pass the same checks and match `Content-Length`. Empty, non-PDF (e.g. an HTML error page) or truncated responses are neither saved locally nor cached, so they can't turn into "already downloaded" files. S3 errors never fail a download: `ordl` warns and falls back to OpenReview, and turns the cache off for the rest of the run after repeated errors or bad credentials.
 - **Rate limits.** Cache hits never touch OpenReview. All cached papers are saved first, before any rate-limit wait. After a wait, `ordl` checks the cache again before each remaining paper, so parallel runs that share the bucket don't download the same paper twice.
 - **Local files.** Existing local PDFs are still skipped, as before. `ordl` never uploads a local file, because its provenance and revision are unknown. Only bytes downloaded from OpenReview in the current run (and revision-checked as above) go to the cache. `--no-skip-existing` replaces local files, preferring the cache.
@@ -112,6 +113,7 @@ Cache layout:
 
 ```
 <prefix>/v1/public/pdf/<note-id>/<revision>.pdf
+<prefix>/v1/public/metadata/<venueid>-<query-hash>.json.gz
 <prefix>/v1/principals/<principal>/pdf/<note-id>/<revision>.pdf
 <prefix>/v1/principals/<principal>/metadata/<venueid>-<query-hash>.json.gz
 ```

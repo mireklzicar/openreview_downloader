@@ -476,8 +476,11 @@ class MetadataCacheTests(unittest.TestCase):
         cache = make_cache(fake, ttl=0)
         cache.put_metadata(self.query, "anonymous", [make_note()])
         self.assertIsNone(cache.get_metadata(self.query, "anonymous"))
+        self.assertIsNone(cache.get_stale_metadata(self.query, "anonymous"))
         self.assertEqual(fake.gets, [])
-        self.assertEqual(len(fake.puts), 1)
+        # The principal entry plus the world-readable snapshot.
+        self.assertEqual(len(fake.puts), 2)
+        self.assertIn(cache.public_metadata_key(self.query), fake.puts)
 
     def test_other_principal_and_corrupt_entries_miss(self):
         fake = FakeS3()
@@ -485,6 +488,10 @@ class MetadataCacheTests(unittest.TestCase):
         cache = make_cache(fake, warnings=warnings)
         cache.put_metadata(self.query, principal_scope("alice@x"), [make_note()])
         self.assertIsNone(cache.get_metadata(self.query, principal_scope("bob@x")))
+        # Without a sign-in, the world-readable snapshot Alice published is used.
+        notes, _age = cache.get_metadata(self.query, "anonymous")
+        self.assertEqual([n.id for n in notes], ["abc123"])
+        del fake.objects[("bucket", cache.public_metadata_key(self.query))]
 
         key = cache.metadata_key(self.query, "anonymous")
         fake.objects[("bucket", key)] = (b"not gzip", {})
@@ -494,6 +501,48 @@ class MetadataCacheTests(unittest.TestCase):
         fake.objects[("bucket", key)] = (gzip.compress(json.dumps(bad).encode()), {})
         self.assertIsNone(cache.get_metadata(self.query, "anonymous"))
         self.assertEqual(len(warnings), 2)
+
+
+class PublicSnapshotTests(unittest.TestCase):
+    query = {"api": cli.API_BASEURL, "content": {"venueid": VENUE}}
+
+    def test_snapshot_keeps_only_world_readable_notes_and_fields(self):
+        fake = FakeS3()
+        cache = make_cache(fake)
+        public = make_note("pub")
+        public.content["authors"] = {"value": ["Ada"], "readers": ["Test.cc/2026/Conference"]}
+        public.content["abstract"] = {"value": "x", "nonreaders": ["~Bob1"]}
+        private = make_note("priv", public=False)
+        hidden = make_note("hidden")
+        hidden.nonreaders = ["~Bob1"]
+        cache.put_metadata(self.query, principal_scope("alice@x"), [public, private, hidden])
+
+        notes, _age = cache.get_metadata(self.query, "anonymous")
+        self.assertEqual([n.id for n in notes], ["pub"])
+        self.assertNotIn("authors", notes[0].content)
+        self.assertNotIn("abstract", notes[0].content)
+        self.assertIn("title", notes[0].content)
+        self.assertEqual(s3cache.note_pdf_ref(notes[0]), "/pdf/aaaa.pdf")
+        # Alice herself still gets her full view.
+        full, _age = cache.get_metadata(self.query, principal_scope("alice@x"))
+        self.assertEqual([n.id for n in full], ["pub", "priv", "hidden"])
+        self.assertTrue(cache.public_metadata_key(self.query).startswith("team/ordl/v1/public/metadata/"))
+
+    def test_signed_in_runs_never_read_the_public_snapshot(self):
+        cache = make_cache()
+        cache.put_metadata(self.query, "anonymous", [make_note()])
+        self.assertIsNone(cache.get_metadata(self.query, principal_scope("bob@x")))
+        self.assertIsNone(cache.get_stale_metadata(self.query, principal_scope("bob@x")))
+
+    def test_stale_snapshot_is_returned_regardless_of_ttl(self):
+        now = [1_000_000.0]
+        cache = make_cache(ttl=60, clock=lambda: now[0])
+        cache.put_metadata(self.query, principal_scope("alice@x"), [make_note()])
+        now[0] += 86_400
+        self.assertIsNone(cache.get_metadata(self.query, "anonymous"))
+        notes, age = cache.get_stale_metadata(self.query, "anonymous")
+        self.assertEqual(age, 86_400)
+        self.assertEqual([n.id for n in notes], ["abc123"])
 
 
 class FakeOpenReview:
@@ -872,12 +921,23 @@ class MainWithCacheTests(unittest.TestCase):
         self.build_calls = 0
         self.sessions = []
 
-    def run_main(self, responses, extra_args=()):
+    def run_main(self, responses, extra_args=(), signed_in=True, prompt=None):
+        """Run ``ordl oral``. ``signed_in=False`` means no environment or saved
+        credentials; ``prompt`` then answers the interactive sign-in (TTY)."""
         upstream = FakeOpenReview({VENUE: self.notes})
+        self.built_with = getattr(self, "built_with", [])
 
-        def build_client(_credentials):
+        class Anonymous(FakeOpenReview):
+            def get_all_notes(self, content):
+                self.queries.append(content["venueid"])
+                raise RuntimeError("ChallengeRequiredError: verify you are human")
+
+        anonymous = Anonymous({})
+
+        def build_client(credentials):
             self.build_calls += 1
-            return upstream
+            self.built_with.append(credentials[2])
+            return upstream if credentials[0] else anonymous
 
         session = FakeSession(responses)
         self.sessions.append(session)
@@ -888,14 +948,94 @@ class MainWithCacheTests(unittest.TestCase):
             "OPENREVIEW_USERNAME": "user@example.com",
             "OPENREVIEW_PASSWORD": "pw",
         }
-        stdout = io.StringIO()
+        stdin = io.StringIO()
+        stdin.isatty = lambda: prompt is not None
+        self.prompts = getattr(self, "prompts", 0)
+
+        def prompt_credentials():
+            self.prompts += 1
+            return prompt
+
+        stdout, stderr = io.StringIO(), io.StringIO()
         with patch.dict(os.environ, env), \
                 patch.object(cli, "build_client", build_client), \
                 patch.object(cli, "build_pdf_session", lambda: session), \
+                patch.object(cli, "load_saved_credentials", lambda: (None, None, None)), \
+                patch.object(cli, "prompt_credentials", prompt_credentials), \
+                patch.object(cli.sys, "stdin", stdin), \
                 patch.object(s3cache, "create_s3_client", lambda _config: self.fake_s3), \
-                redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            if not signed_in:
+                del os.environ["OPENREVIEW_USERNAME"], os.environ["OPENREVIEW_PASSWORD"]
             cli.main(["oral", "--venue-id", VENUE, "--out-dir", str(self.out), *extra_args])
+        self.stderr = stderr.getvalue()
         return stdout.getvalue(), upstream, session
+
+    def clear_local(self):
+        for path in (self.out / "oral").iterdir():
+            path.unlink()
+
+    def warm_up(self):
+        self.run_main([FakeResponse(200, pdf_bytes("a")), FakeResponse(200, pdf_bytes("b"))])
+        self.clear_local()
+        self.build_calls = 0
+        self.built_with = []
+
+    def test_warm_cache_needs_no_sign_in_at_all(self):
+        self.warm_up()
+        output, upstream, session = self.run_main([], signed_in=False)
+        self.assertEqual(self.build_calls, 0)
+        self.assertEqual(self.prompts, 0)
+        self.assertEqual(upstream.queries, [])
+        self.assertEqual(session.requested_ids, [])
+        self.assertIn("Saved 2 PDFs", output)
+        self.assertIn("(2 from S3 cache)", output)
+        self.assertFalse(any("/principals/anonymous/" in key for key in self.fake_s3.puts))
+
+    def test_uncached_paper_requires_sign_in_after_saving_cached_ones(self):
+        self.warm_up()
+        pdf_b = next(key for _b, key in self.fake_s3.objects if "/pdf/b/" in key)
+        del self.fake_s3.objects[("bucket", pdf_b)]
+        challenge = FakeResponse(403, b'{"name": "ChallengeRequiredError"}')
+        with self.assertRaises(SystemExit) as ctx:
+            self.run_main([challenge], signed_in=False)
+        self.assertIn("ordl auth", str(ctx.exception.code))
+        self.assertEqual(self.built_with, ["anonymous"])
+        self.assertEqual([int(p.name.split("_")[0]) for p in (self.out / "oral").iterdir()], [1])
+
+    def test_stale_metadata_is_used_when_sign_in_is_impossible(self):
+        self.warm_up()
+        for (bucket, key), (body, meta) in list(self.fake_s3.objects.items()):
+            if "/metadata/" in key:
+                payload = json.loads(gzip.decompress(body))
+                payload["fetched_at"] -= 7 * 86_400
+                self.fake_s3.objects[(bucket, key)] = (gzip.compress(json.dumps(payload).encode()), meta)
+        output, _upstream, session = self.run_main([], signed_in=False)
+        self.assertIn("(2 from S3 cache)", output)
+        self.assertIn("fetched 168h", self.stderr)
+        self.assertIn("ordl auth", self.stderr)
+        self.assertEqual(session.requested_ids, [])
+
+    def test_sign_in_is_asked_only_when_needed_and_scopes_uploads(self):
+        self.notes = [make_note("a", number=1, public=False)]
+        output, upstream, session = self.run_main(
+            [FakeResponse(200, pdf_bytes("a"))],
+            signed_in=False,
+            prompt=("ada@example.com", "pw"),
+        )
+        self.assertEqual(self.prompts, 1)
+        self.assertEqual(self.built_with, ["prompt"])
+        self.assertIn("Saved 1 PDF", output)
+        ada = principal_scope("ada@example.com")
+        keys = [key for _b, key in self.fake_s3.objects]
+        self.assertTrue(any(f"/principals/{ada}/pdf/a/" in key for key in keys))
+        self.assertTrue(any(f"/principals/{ada}/metadata/" in key for key in keys))
+        self.assertFalse(any("/principals/anonymous/" in key for key in keys))
+
+    def test_without_cache_credentials_are_still_asked_up_front(self):
+        with self.assertRaises(SystemExit):
+            self.run_main([], signed_in=False, prompt=(None, None), extra_args=["--no-s3-cache"])
+        self.assertEqual(self.prompts, 1)
 
     def test_repeat_run_needs_no_openreview_requests(self):
         output, upstream, session = self.run_main(

@@ -397,6 +397,32 @@ class CachedNote:
         return f"CachedNote(id={self.id!r}, number={self.number!r})"
 
 
+def _field_world_readable(value) -> bool:
+    if not isinstance(value, dict) or value.get("nonreaders"):
+        return False
+    if "readers" in value:
+        return _world_readable(value.get("readers"), None)
+    return True
+
+
+def public_note_dict(note) -> Optional[Dict]:
+    """The world-readable part of a note, or None if the note is restricted.
+
+    This is what an anonymous OpenReview request would show: the note must be
+    readable by ``everyone`` without ``nonreaders``, and every content field
+    restricted to fewer readers is dropped.
+    """
+    record = note_to_dict(note)
+    if not _world_readable(record.get("readers"), record.get("nonreaders")):
+        return None
+    record["content"] = {
+        field: value
+        for field, value in record["content"].items()
+        if _field_world_readable(value)
+    }
+    return record
+
+
 def note_to_dict(note) -> Dict:
     """Serialize only the fields the CLI needs; drop all other content."""
     record = {"id": getattr(note, "id", None)}
@@ -506,6 +532,8 @@ class S3Cache:
             "metadata_hits": 0,
             "metadata_misses": 0,
             "metadata_uploads": 0,
+            "metadata_stale_hits": 0,
+            "public_metadata_uploads": 0,
         }
 
     # ---- keys -----------------------------------------------------------
@@ -524,16 +552,24 @@ class S3Cache:
             return self._key("public", "pdf", name)
         return self._key("principals", _safe_component(principal), "pdf", name)
 
-    def metadata_key(self, query: Dict, principal: str) -> str:
+    @staticmethod
+    def _metadata_name(query: Dict) -> str:
         canonical = json.dumps(query, sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
         label = _safe_component(str((query.get("content") or {}).get("venueid", "query")))
+        return f"{label}-{digest}.json.gz"
+
+    def metadata_key(self, query: Dict, principal: str) -> str:
         return self._key(
             "principals",
             _safe_component(principal),
             "metadata",
-            f"{label}-{digest}.json.gz",
+            self._metadata_name(query),
         )
+
+    def public_metadata_key(self, query: Dict) -> str:
+        """World-readable snapshot of a query, usable without signing in."""
+        return self._key("public", "metadata", self._metadata_name(query))
 
     # ---- error handling ---------------------------------------------------
 
@@ -662,15 +698,20 @@ class S3Cache:
 
     # ---- metadata -----------------------------------------------------------
 
-    def get_metadata(
-        self, query: Dict, principal: str
+    def _metadata_keys(self, query: Dict, principal: str) -> List[str]:
+        keys = [self.metadata_key(query, principal)]
+        if principal == ANONYMOUS_PRINCIPAL:
+            # Without a sign-in, the world-readable snapshot that any signed-in
+            # run publishes is exactly what OpenReview would show anonymously.
+            keys.append(self.public_metadata_key(query))
+        return keys
+
+    def _read_metadata(
+        self, key: str, query: Dict
     ) -> Optional[Tuple[List[CachedNote], float]]:
-        """Return (notes, age_seconds) for a fresh entry, else None."""
-        if self.config.metadata_ttl <= 0:
-            return None
-        result = self._get(self.metadata_key(query, principal), "metadata read")
+        """Return (notes, age_seconds) for a well-formed entry, else None."""
+        result = self._get(key, "metadata read")
         if result is None:
-            self.stats["metadata_misses"] += 1
             return None
         body, _metadata = result
         try:
@@ -687,15 +728,46 @@ class S3Cache:
             fetched_at = float(payload["fetched_at"])
             notes = notes_from_dicts(payload["notes"])
         except Exception as exc:  # noqa: BLE001
-            self.stats["metadata_misses"] += 1
             self.warn(f"S3 cache: ignoring unreadable metadata entry ({exc}).")
             return None
         age = self.clock() - fetched_at
-        if age > self.config.metadata_ttl or age < -FUTURE_SKEW_SECONDS:
-            self.stats["metadata_misses"] += 1
+        if age < -FUTURE_SKEW_SECONDS:
             return None
-        self.stats["metadata_hits"] += 1
         return notes, max(0.0, age)
+
+    def get_metadata(
+        self, query: Dict, principal: str
+    ) -> Optional[Tuple[List[CachedNote], float]]:
+        """Return (notes, age_seconds) for a fresh entry, else None."""
+        if self.config.metadata_ttl <= 0:
+            return None
+        for key in self._metadata_keys(query, principal):
+            entry = self._read_metadata(key, query)
+            if entry is not None and entry[1] <= self.config.metadata_ttl:
+                self.stats["metadata_hits"] += 1
+                return entry
+        self.stats["metadata_misses"] += 1
+        return None
+
+    def get_stale_metadata(
+        self, query: Dict, principal: str
+    ) -> Optional[Tuple[List[CachedNote], float]]:
+        """Newest well-formed entry regardless of age, for when OpenReview
+        cannot be asked (no sign-in). ``metadata_ttl`` 0 opts out."""
+        if self.config.metadata_ttl <= 0:
+            return None
+        entries = [
+            entry
+            for entry in (
+                self._read_metadata(key, query)
+                for key in self._metadata_keys(query, principal)
+            )
+            if entry is not None
+        ]
+        if not entries:
+            return None
+        self.stats["metadata_stale_hits"] += 1
+        return min(entries, key=lambda entry: entry[1])
 
     def put_metadata(self, query: Dict, principal: str, notes) -> bool:
         payload = {
@@ -722,6 +794,26 @@ class S3Cache:
         )
         if stored:
             self.stats["metadata_uploads"] += 1
+        public_notes = [
+            record
+            for record in (public_note_dict(note) for note in notes)
+            if record is not None
+        ]
+        public_payload = dict(payload, notes=public_notes)
+        try:
+            public_body = gzip.compress(
+                json.dumps(public_payload, sort_keys=True, default=str).encode("utf-8")
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.warn(f"S3 cache: could not serialize public metadata ({exc}).")
+            return stored
+        if self._put(
+            self.public_metadata_key(query),
+            public_body,
+            "metadata write",
+            ContentType="application/gzip",
+        ):
+            self.stats["public_metadata_uploads"] += 1
         return stored
 
 
