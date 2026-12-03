@@ -275,9 +275,9 @@ class DownloadTests(unittest.TestCase):
     def test_waits_for_quota_reset_and_retries_same_paper(self):
         session = FakeSession(
             [
-                FakeResponse(200, b"%PDF-1", headers=QUOTA_HEADERS),
+                FakeResponse(200, b"%PDF-1\n%%EOF\n", headers=QUOTA_HEADERS),
                 self.rate_limited(),
-                FakeResponse(200, b"%PDF-2", headers=QUOTA_HEADERS),
+                FakeResponse(200, b"%PDF-2\n%%EOF\n", headers=QUOTA_HEADERS),
             ]
         )
         sleeps = []
@@ -290,7 +290,7 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(saved, 2)
         self.assertEqual(session.requested_ids, ["a", "b", "b"])
         self.assertEqual(len(sleeps), 3 + 5 + 1)
-        self.assertEqual(items[1][2].read_bytes(), b"%PDF-2")
+        self.assertEqual(items[1][2].read_bytes(), b"%PDF-2\n%%EOF\n")
 
     def test_exit_mode_stops_with_resume_hint(self):
         session = FakeSession([self.rate_limited()])
@@ -316,8 +316,8 @@ class DownloadTests(unittest.TestCase):
     def test_prints_one_line_per_saved_pdf(self):
         session = FakeSession(
             [
-                FakeResponse(200, b"%PDF-1", headers=QUOTA_HEADERS),
-                FakeResponse(200, b"%PDF-2", headers=QUOTA_HEADERS),
+                FakeResponse(200, b"%PDF-1\n%%EOF\n", headers=QUOTA_HEADERS),
+                FakeResponse(200, b"%PDF-2\n%%EOF\n", headers=QUOTA_HEADERS),
             ]
         )
         output = io.StringIO()
