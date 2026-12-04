@@ -250,6 +250,36 @@ def credentials_principal(
     return s3cache.principal_scope(username if username and password else None)
 
 
+class Identity:
+    """Who this run talks to OpenReview as; may sign in partway through.
+
+    With the S3 cache, ``ordl`` starts without prompting and only asks for
+    credentials once something is not cached, so the cache scope (principal)
+    can change during a run.
+    """
+
+    def __init__(self, credentials: Tuple[Optional[str], Optional[str], str]) -> None:
+        self.set(credentials)
+
+    def set(self, credentials: Tuple[Optional[str], Optional[str], str]) -> None:
+        self.credentials = credentials
+        self.principal = credentials_principal(credentials)
+
+    @property
+    def signed_in(self) -> bool:
+        return self.principal != s3cache.ANONYMOUS_PRINCIPAL
+
+
+def scope_of(principal) -> str:
+    """The cache principal now, for a fixed string or a live ``Identity``."""
+    return principal.principal if isinstance(principal, Identity) else principal
+
+
+def needs_sign_in(exc: Exception) -> bool:
+    """OpenReview refused the request because nobody is signed in."""
+    return isinstance(exc, ClientInitError) or is_challenge_required(exc)
+
+
 def conference_dir(venue_id: str) -> Path:
     """Pick a readable directory name from the venue id."""
     parts = venue_id.split("/")
@@ -813,19 +843,38 @@ def fetch_query_notes(
     cache: Optional["s3cache.S3Cache"] = None,
     principal: str = s3cache.ANONYMOUS_PRINCIPAL,
     cache_ages: Optional[List[float]] = None,
+    stale_ages: Optional[List[float]] = None,
 ) -> List:
-    """Fetch one OpenReview note query, through the S3 metadata cache if any."""
+    """Fetch one OpenReview note query, through the S3 metadata cache if any.
+
+    If OpenReview can't be asked because nobody is signed in, the newest
+    cached snapshot is used even when it is older than the metadata TTL.
+    """
     query = {"api": API_BASEURL, "content": dict(content_query)}
     if cache is not None:
-        cached = cache.get_metadata(query, principal)
+        cached = cache.get_metadata(query, scope_of(principal))
         if cached is not None:
             notes, age = cached
             if cache_ages is not None:
                 cache_ages.append(age)
             return notes
-    notes = client.get_all_notes(content=dict(content_query))
+    try:
+        notes = client.get_all_notes(content=dict(content_query))
+    except Exception as exc:  # noqa: BLE001
+        stale = (
+            cache.get_stale_metadata(query, scope_of(principal))
+            if cache is not None and needs_sign_in(exc)
+            else None
+        )
+        if stale is None:
+            raise
+        notes, age = stale
+        if stale_ages is not None:
+            stale_ages.append(age)
+        return notes
     if cache is not None:
-        cache.put_metadata(query, principal, notes)
+        # Evaluated after the request: it may have signed in just now.
+        cache.put_metadata(query, scope_of(principal), notes)
     return notes
 
 
@@ -836,9 +885,12 @@ def fetch_notes(
     cache: Optional["s3cache.S3Cache"] = None,
     principal: str = s3cache.ANONYMOUS_PRINCIPAL,
     cache_ages: Optional[List[float]] = None,
+    stale_ages: Optional[List[float]] = None,
 ) -> Tuple[List, List]:
     def fetch(content_query):
-        return fetch_query_notes(client, content_query, cache, principal, cache_ages)
+        return fetch_query_notes(
+            client, content_query, cache, principal, cache_ages, stale_ages
+        )
 
     accepted = fetch({"venueid": venue_id})
     rejected: List = []
@@ -1328,7 +1380,7 @@ def download_papers(
     session=None,
     sleep=None,
     cache: Optional["s3cache.S3Cache"] = None,
-    principal: str = s3cache.ANONYMOUS_PRINCIPAL,
+    principal: "str | Identity" = s3cache.ANONYMOUS_PRINCIPAL,
 ) -> int:
     """Download selected papers; return the number saved this run.
 
@@ -1361,7 +1413,7 @@ def download_papers(
             tqdm.write(f"Skipping {note.id}: no pdf field")
             progress.update(1)
             continue
-        cached = cache.get_pdf(note, principal) if cache is not None else None
+        cached = cache.get_pdf(note, scope_of(principal)) if cache is not None else None
         if cached is None:
             upstream.append(item)
             continue
@@ -1377,7 +1429,7 @@ def download_papers(
     recheck_cache = False
     for index, (note, category, path, _match_info) in enumerate(upstream):
         if recheck_cache and cache is not None:
-            cached = cache.get_pdf(note, principal)
+            cached = cache.get_pdf(note, scope_of(principal))
             if cached is not None:
                 if save_pdf(path, cached):
                     saved += 1
@@ -1419,7 +1471,7 @@ def download_papers(
                 wait_with_countdown(exc.wait_seconds + 5, sleep=sleep)
                 recheck_cache = True
                 if cache is not None:
-                    cached = cache.get_pdf(note, principal)
+                    cached = cache.get_pdf(note, scope_of(principal))
                     if cached is not None:
                         pdf_bytes = cached
                         from_cache = True
@@ -1451,7 +1503,7 @@ def download_papers(
             # only after the local save, so a slow cache never costs a PDF.
             current = current_note_for_upload(client, note, cache.warn)
             if current is not None:
-                cache.put_pdf(current, principal, pdf_bytes)
+                cache.put_pdf(current, scope_of(principal), pdf_bytes)
         report_saved(category, path)
         progress.update(1)
         if (
@@ -1491,12 +1543,26 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         if argv is not None:
             sys.argv = original_argv
 
-    credentials = resolve_credentials()
-    client = LazyClient(lambda: build_client(credentials))
-    principal = credentials_principal(credentials)
     cache = s3cache.open_cache(
         getattr(args, "s3_cache_config", None), warn=cache_warning
     )
+    # Without the cache, ask for credentials up front as before. With it, a
+    # fully cached run needs no sign-in, so only ask once OpenReview is needed.
+    identity = Identity(resolve_credentials(allow_prompt=cache is None))
+
+    def make_client():
+        if not identity.signed_in and cache is not None and sys.stdin.isatty():
+            tqdm.write(
+                "Not everything is in the S3 cache; sign in to OpenReview to "
+                "fetch the rest.",
+                file=sys.stderr,
+            )
+            username, password = prompt_credentials()
+            if username and password:
+                identity.set((username, password, "prompt"))
+        return build_client(identity.credentials)
+
+    client = LazyClient(make_client)
     for notice in getattr(args, "s3_cache_notices", []):
         print(notice, file=sys.stderr)
     if cache is not None:
@@ -1513,14 +1579,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     else:
         status(f"Fetching accepted submissions for {args.venue_id}...", args)
     metadata_ages: List[float] = []
+    stale_ages: List[float] = []
     try:
         accepted, rejected = fetch_notes(
             client,
             args.venue_id,
             need_rejected,
             cache=cache,
-            principal=principal,
+            principal=identity,
             cache_ages=metadata_ages,
+            stale_ages=stale_ages,
         )
     except Exception as exc:  # noqa: BLE001
         if is_challenge_required(exc):
@@ -1531,7 +1599,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     finally:
         if downloading:
             clear_transient_status()
-    if metadata_ages:
+    if stale_ages:
+        print(
+            "Using cached OpenReview metadata from S3 "
+            f"(fetched {format_duration(max(stale_ages + metadata_ages))} ago). "
+            "Sign in with `ordl auth` to refresh it.",
+            file=sys.stderr,
+        )
+    elif metadata_ages:
         print(
             "Using cached OpenReview metadata from S3 "
             f"(fetched {format_duration(max(metadata_ages))} ago).",
@@ -1591,7 +1666,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         to_download,
         on_rate_limit=args.on_rate_limit,
         cache=cache,
-        principal=principal,
+        principal=identity,
     )
     summary = f"Saved {saved} PDF{'' if saved == 1 else 's'} to {base_dir}/"
     if cache is not None and cache.stats["pdf_hits"]:
